@@ -1,0 +1,22 @@
+{
+  "name": "decisioniq",
+  "version": "1.0.0",
+  "description": "Intelligent Decision Capture Agent for Slack",
+  "main": "src/app.js",
+  "scripts": {
+    "start": "node src/app.js",
+    "mcp": "node src/mcp-server.js",
+    "dev": "nodemon src/app.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.104.2",
+    "@notionhq/client": "^5.22.0",
+    "@slack/bolt": "^3.17.1",
+    "dotenv": "^16.4.5",
+    "express": "^5.2.1",
+    "pg": "^8.21.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.0"
+  }
+}
