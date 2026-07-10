@@ -62,43 +62,25 @@ async function syncToNotion(summary, category, decidedBy) {
   }
 }
 
-async function detectDecision(messageText) {
+// Single LLM call for both detection and topic extraction
+async function analyzeMessage(messageText) {
   const response = await anthropic.messages.create({
     model: 'claude-sonnet-4-6',
-    max_tokens: 300,
+    max_tokens: 400,
     messages: [{
       role: 'user',
-      content: `Analyze this Slack message and determine if a decision was made.
-
-Message: "${messageText}"
-
-Reply in this exact JSON format only, no other text:
+      content: `Analyze this Slack message. Reply in this exact JSON format only, no other text:
 {
   "is_decision": true or false,
   "confidence": 0.0 to 1.0,
-  "summary": "one sentence summary of the decision, or null if not a decision",
-  "category": "architecture|product|process|people|budget|general or null"
+  "summary": "one sentence summary if decision, or null",
+  "category": "architecture|product|process|people|budget|general or null",
+  "topics": ["2-3 short keyword strings representing the main topics"]
 }
-
-Decision indicators: "we decided", "let's go with", "agreed", "we will", "going with", "the plan is", "we'll use", "decided to".`
-    }]
-  });
-  let text = response.content[0].text.trim();
-  text = text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-  return JSON.parse(text);
-}
-
-async function extractTopics(messageText) {
-  const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-6',
-    max_tokens: 100,
-    messages: [{
-      role: 'user',
-      content: `Extract 2-3 key topics from this message as a JSON array of short keyword strings. Reply with JSON array only, no other text.
 
 Message: "${messageText}"
 
-Example reply: ["database", "postgresql", "backend"]`
+Decision indicators: "we decided", "let's go with", "agreed", "we will", "going with", "the plan is", "we'll use", "decided to".`
     }]
   });
   let text = response.content[0].text.trim();
@@ -125,7 +107,7 @@ app.message(async ({ message, client }) => {
   if (botUserId && message.user === botUserId) return;
 
   try {
-    const result = await detectDecision(message.text);
+    const result = await analyzeMessage(message.text);
     console.log(`Message: "${message.text.substring(0, 50)}..."`);
     console.log(`Detection: is_decision=${result.is_decision}, confidence=${result.confidence}`);
 
@@ -148,7 +130,13 @@ app.message(async ({ message, client }) => {
               text: { type: 'plain_text', text: '✅ Log Decision', emoji: true },
               style: 'primary',
               action_id: 'log_decision',
-              value: JSON.stringify({ summary: result.summary, category: result.category, channel: message.channel, user: message.user }),
+              value: JSON.stringify({ summary: result.summary, category: result.category, channel: message.channel, user: message.user, thread_ts: message.ts, full_context: message.text }),
+            },
+            {
+              type: 'button',
+              text: { type: 'plain_text', text: '✏️ Edit', emoji: true },
+              action_id: 'edit_decision',
+              value: JSON.stringify({ summary: result.summary, category: result.category, channel: message.channel, user: message.user, thread_ts: message.ts, full_context: message.text }),
             },
             {
               type: 'button',
@@ -161,7 +149,7 @@ app.message(async ({ message, client }) => {
       });
 
     } else if (!result.is_decision && !isOnCooldown(message.channel)) {
-      const topics = await extractTopics(message.text);
+      const topics = result.topics || [];
       console.log('Extracted topics:', topics);
 
       const conditions = topics.map((_, i) => `summary ILIKE $${i + 1}`).join(' OR ');
@@ -199,8 +187,8 @@ app.action('log_decision', async ({ body, ack, client }) => {
   const data = JSON.parse(body.actions[0].value);
 
   await pool.query(
-    `INSERT INTO decisions (workspace_id, channel_id, summary, decided_by, category) VALUES ($1, $2, $3, $4, $5)`,
-    [body.team.id, data.channel, data.summary, [data.user], data.category]
+    `INSERT INTO decisions (workspace_id, channel_id, summary, decided_by, category, thread_ts, full_context) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [body.team.id, data.channel, data.summary, [data.user], data.category, data.thread_ts || null, data.full_context || null]
   );
 
   let userName = data.user;
@@ -234,7 +222,96 @@ app.action('dismiss_decision', async ({ body, ack, client }) => {
   });
 });
 
-app.command('/decide', async ({ command, ack, respond }) => {
+app.action('edit_decision', async ({ body, ack, client }) => {
+  await ack();
+  const data = JSON.parse(body.actions[0].value);
+
+  await client.views.open({
+    trigger_id: body.trigger_id,
+    view: {
+      type: 'modal',
+      callback_id: 'edit_decision_submit',
+      private_metadata: JSON.stringify({ ...data, message_ts: body.message.ts, channel_id: body.channel.id }),
+      title: { type: 'plain_text', text: '✏️ Edit Decision' },
+      submit: { type: 'plain_text', text: 'Log Decision' },
+      close: { type: 'plain_text', text: 'Cancel' },
+      blocks: [
+        {
+          type: 'input',
+          block_id: 'summary_block',
+          label: { type: 'plain_text', text: 'Decision Summary' },
+          element: {
+            type: 'plain_text_input',
+            action_id: 'summary',
+            initial_value: data.summary,
+            placeholder: { type: 'plain_text', text: 'What was decided?' },
+          },
+        },
+        {
+          type: 'input',
+          block_id: 'category_block',
+          label: { type: 'plain_text', text: 'Category' },
+          element: {
+            type: 'static_select',
+            action_id: 'category',
+            initial_option: (() => {
+              const map = {
+                architecture: '🏗️ Architecture',
+                product: '📦 Product',
+                process: '⚙️ Process',
+                people: '👥 People',
+                budget: '💰 Budget',
+                general: '📋 General',
+              };
+              const label = map[data.category] || '📋 General';
+              const val = map[data.category] ? data.category : 'general';
+              return { text: { type: 'plain_text', text: label }, value: val };
+            })(),
+            options: [
+              { text: { type: 'plain_text', text: '🏗️ Architecture' }, value: 'architecture' },
+              { text: { type: 'plain_text', text: '📦 Product' }, value: 'product' },
+              { text: { type: 'plain_text', text: '⚙️ Process' }, value: 'process' },
+              { text: { type: 'plain_text', text: '👥 People' }, value: 'people' },
+              { text: { type: 'plain_text', text: '💰 Budget' }, value: 'budget' },
+              { text: { type: 'plain_text', text: '📋 General' }, value: 'general' },
+            ],
+          },
+        },
+      ],
+    },
+  });
+});
+
+app.view('edit_decision_submit', async ({ ack, body, view, client }) => {
+  await ack();
+  const meta = JSON.parse(view.private_metadata);
+  const summary = view.state.values.summary_block.summary.value;
+  const category = view.state.values.category_block.category.selected_option.value;
+
+  await pool.query(
+    `INSERT INTO decisions (workspace_id, channel_id, summary, decided_by, category, thread_ts, full_context)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [body.team.id, meta.channel, summary, [meta.user], category, meta.thread_ts || null, meta.full_context || null]
+  );
+
+  let userName = meta.user;
+  try {
+    const userInfo = await client.users.info({ user: meta.user });
+    userName = userInfo.user.profile.real_name || userInfo.user.name || meta.user;
+  } catch (err) {}
+  await syncToNotion(summary, category, [userName]);
+
+  await client.chat.update({
+    channel: meta.channel_id,
+    ts: meta.message_ts,
+    text: '✅ Decision logged!',
+    blocks: [
+      { type: 'section', text: { type: 'mrkdwn', text: `✅ *Decision logged & synced to Notion!*\n_${summary}_` } },
+    ],
+  });
+});
+
+app.command('/decide', async ({ command, ack, respond, client }) => {
   await ack();
   const text = command.text.trim();
 
@@ -254,9 +331,10 @@ app.command('/decide', async ({ command, ack, respond }) => {
     case 'recall': {
       const topic = args.join(' ');
       if (!topic) { await respond('Example: `/decide recall database`'); return; }
+      const workspaceId = command.team_id;
       const results = await pool.query(
-        `SELECT * FROM decisions WHERE summary ILIKE $1 ORDER BY created_at DESC LIMIT 5`,
-        [`%${topic}%`]
+        `SELECT * FROM decisions WHERE workspace_id = $1 AND summary ILIKE $2 ORDER BY created_at DESC LIMIT 5`,
+        [workspaceId, `%${topic}%`]
       );
       if (results.rows.length === 0) { await respond(`No decisions found about *"${topic}"*.`); return; }
       await respond({
@@ -270,14 +348,62 @@ app.command('/decide', async ({ command, ack, respond }) => {
       });
       break;
     }
+    case 'log': {
+      await client.views.open({
+        trigger_id: command.trigger_id,
+        view: {
+          type: 'modal',
+          callback_id: 'manual_log_submit',
+          private_metadata: JSON.stringify({ workspace_id: command.team_id, channel_id: command.channel_id, user: command.user_id }),
+          title: { type: 'plain_text', text: '📝 Log a Decision' },
+          submit: { type: 'plain_text', text: 'Log Decision' },
+          close: { type: 'plain_text', text: 'Cancel' },
+          blocks: [
+            {
+              type: 'input',
+              block_id: 'summary_block',
+              label: { type: 'plain_text', text: 'What was decided?' },
+              element: { type: 'plain_text_input', action_id: 'summary', placeholder: { type: 'plain_text', text: 'e.g. We will use PostgreSQL for the new service' } },
+            },
+            {
+              type: 'input',
+              block_id: 'category_block',
+              label: { type: 'plain_text', text: 'Category' },
+              element: {
+                type: 'static_select',
+                action_id: 'category',
+                initial_option: { text: { type: 'plain_text', text: '📋 General' }, value: 'general' },
+                options: [
+                  { text: { type: 'plain_text', text: '🏗️ Architecture' }, value: 'architecture' },
+                  { text: { type: 'plain_text', text: '📦 Product' }, value: 'product' },
+                  { text: { type: 'plain_text', text: '⚙️ Process' }, value: 'process' },
+                  { text: { type: 'plain_text', text: '👥 People' }, value: 'people' },
+                  { text: { type: 'plain_text', text: '💰 Budget' }, value: 'budget' },
+                  { text: { type: 'plain_text', text: '📋 General' }, value: 'general' },
+                ],
+              },
+            },
+            {
+              type: 'input',
+              block_id: 'rationale_block',
+              optional: true,
+              label: { type: 'plain_text', text: 'Why was this decided? (optional)' },
+              element: { type: 'plain_text_input', action_id: 'rationale', multiline: true, placeholder: { type: 'plain_text', text: 'Reasons, constraints, context...' } },
+            },
+          ],
+        },
+      });
+      break;
+    }
     case 'dbtest': {
-      const count = await pool.query('SELECT COUNT(*) FROM decisions');
+      const count = await pool.query('SELECT COUNT(*) FROM decisions WHERE workspace_id = $1', [command.team_id]);
       await respond(`✅ Database working! Total decisions stored: *${count.rows[0].count}*`);
       break;
     }
     case 'digest': {
       const decisions = await pool.query(
-        "SELECT * FROM decisions WHERE created_at > NOW() - INTERVAL '7 days' ORDER BY created_at DESC"
+        "SELECT * FROM decisions WHERE workspace_id = $1 AND created_at > NOW() - INTERVAL '7 days' ORDER BY created_at DESC",
+        [command.team_id]
       );
       if (decisions.rows.length === 0) { await respond('No decisions made this week yet!'); return; }
       const lines = decisions.rows.map((d, i) =>
@@ -294,7 +420,7 @@ app.command('/decide', async ({ command, ack, respond }) => {
     }
     case 'export': {
       await respond('⏳ Exporting all decisions to Notion...');
-      const all = await pool.query('SELECT * FROM decisions ORDER BY category, created_at DESC');
+      const all = await pool.query('SELECT * FROM decisions WHERE workspace_id = $1 ORDER BY category, created_at DESC', [command.team_id]);
       if (all.rows.length === 0) { await respond('No decisions to export yet!'); return; }
 
       const grouped = {};
@@ -339,10 +465,11 @@ app.event('app_home_opened', async ({ event, client }) => {
   if (event.tab !== 'home') return;
 
   try {
-    const recent = await pool.query('SELECT * FROM decisions ORDER BY created_at DESC LIMIT 8');
-    const stats = await pool.query('SELECT COUNT(*) as total FROM decisions');
-    const weekStats = await pool.query("SELECT COUNT(*) as week FROM decisions WHERE created_at > NOW() - INTERVAL '7 days'");
-    const catStats = await pool.query('SELECT category, COUNT(*) as count FROM decisions GROUP BY category ORDER BY count DESC LIMIT 1');
+    const workspaceId = event.view?.team_id || event.team_id || 'default';
+    const recent = await pool.query('SELECT * FROM decisions WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 8', [workspaceId]);
+    const stats = await pool.query('SELECT COUNT(*) as total FROM decisions WHERE workspace_id = $1', [workspaceId]);
+    const weekStats = await pool.query("SELECT COUNT(*) as week FROM decisions WHERE workspace_id = $1 AND created_at > NOW() - INTERVAL '7 days'", [workspaceId]);
+    const catStats = await pool.query('SELECT category, COUNT(*) as count FROM decisions WHERE workspace_id = $1 GROUP BY category ORDER BY count DESC LIMIT 1', [workspaceId]);
 
     const total = parseInt(stats.rows[0].total);
     const thisWeek = weekStats.rows[0].week;
@@ -417,9 +544,10 @@ app.action('home_search', async ({ ack, body, client }) => {
 app.view('search_modal', async ({ ack, body, view, client }) => {
   await ack();
   const query = view.state.values.search_block.search_input.value;
+  const workspaceId = body.team?.id || body.view?.team_id || 'default';
   const results = await pool.query(
-    'SELECT * FROM decisions WHERE summary ILIKE $1 ORDER BY created_at DESC LIMIT 5',
-    [`%${query}%`]
+    'SELECT * FROM decisions WHERE workspace_id = $1 AND summary ILIKE $2 ORDER BY created_at DESC LIMIT 5',
+    [workspaceId, `%${query}%`]
   );
 
   const text = results.rows.length === 0
@@ -429,6 +557,32 @@ app.view('search_modal', async ({ ack, body, view, client }) => {
   await client.chat.postMessage({
     channel: body.user.id,
     text: `🔍 *Results for "${query}"*\n${text}`,
+  });
+});
+
+app.view('manual_log_submit', async ({ ack, body, view, client }) => {
+  await ack();
+  const meta = JSON.parse(view.private_metadata);
+  const summary = view.state.values.summary_block.summary.value;
+  const category = view.state.values.category_block.category.selected_option.value;
+  const rationale = view.state.values.rationale_block?.rationale?.value || null;
+
+  await pool.query(
+    `INSERT INTO decisions (workspace_id, channel_id, summary, decided_by, category, full_context)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [meta.workspace_id, meta.channel_id, summary, [meta.user], category, rationale]
+  );
+
+  let userName = meta.user;
+  try {
+    const userInfo = await client.users.info({ user: meta.user });
+    userName = userInfo.user.profile.real_name || userInfo.user.name || meta.user;
+  } catch (err) {}
+  await syncToNotion(summary, category, [userName]);
+
+  await client.chat.postMessage({
+    channel: meta.user,
+    text: `✅ *Decision logged!*\n_${summary}_ · ${category}`,
   });
 });
 
