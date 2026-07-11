@@ -1,0 +1,44 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: decisioniq
+      POSTGRES_PASSWORD: decisioniq
+      POSTGRES_DB: decisioniq
+    ports:
+      - "5432:5432"
+    volumes:
+      - decisioniq-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U decisioniq"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrate:
+    build: .
+    command: node dist/db/migrate.js
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://decisioniq:decisioniq@db:5432/decisioniq
+    depends_on:
+      db:
+        condition: service_healthy
+
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://decisioniq:decisioniq@db:5432/decisioniq
+    ports:
+      - "3300:3300"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  decisioniq-db:

@@ -7,6 +7,31 @@ DecisionIQ is a Slack agent that automatically detects decisions made in convers
 
 ---
 
+## Implementation Status
+
+The plan below was reviewed against the actual codebase in `src/`; every gap that review found has an implementation here:
+
+- **RTS**: `src/search/rts.ts` wraps `assistant.search.context` with `action_token`; proactive surfacing and `/decide recall` use it with a Postgres fallback (see `src/engine/scorer.ts`).
+- **MCP inbound**: `src/mcp/server.ts` + `src/mcp/auth.ts` — every call is authenticated (bearer tokens by default, OAuth2 mode available). No unauthenticated path exists.
+- **MCP outbound**: `src/mcp/client.ts` — generic JSON-RPC client, used for Slack's MCP server and available to any MCP-speaking tool.
+- **Slack AI / Agent Builder**: `src/events/assistantThread.ts`, `src/agent/` — `assistant_thread_started` handler, suggested prompts, best-effort streamed replies.
+- **External integrations**: `src/integrations/` — Notion (existing), plus Linear, Jira, and GitHub, all wired to decision-to-ticket linking (`decision_links` table).
+- **Export**: `/decide export [notion|csv|markdown]` (`src/commands/decide.ts`).
+- **Relevance scoring**: `src/engine/scorer.ts` — pgvector cosine similarity (Voyage AI embeddings) with trigram fallback when no embeddings provider is configured.
+- **Agent Home**: `src/ui/home.ts` — channel/date/participant/category filters, "Catch me up", and thread Q&A for "who made the most decisions" / "conflicting decisions" (`src/agent/thread.ts`).
+- **Smart Digest**: `src/digest/scheduler.ts` — hourly cron tick, per-user timezone-aware push, not just the manual `/decide digest` pull.
+- **Tags**: free-form (`engine/categorizer.ts::normalizeTags`) alongside the five preset categories.
+- **Resilience**: `src/utils/retry.ts` (backoff + jitter, honors `retry-after`) wraps every Slack/DB/Anthropic call; `src/utils/debounce.ts` debounces per-thread detection; LLM failures fall back to keyword matching.
+- **Tests**: `tests/unit/` (30 tests, `npm test`), plus `tests/integration/` and `tests/e2e/` scaffolding with setup notes for what needs real credentials.
+- **Settings modal**: `src/ui/modals.ts::buildSettingsModal` — digest frequency/hour, timezone, monitored channels, proactive notifications.
+- **Deployment**: `Dockerfile` + `docker-compose.yml` (app + Postgres/pgvector + one-shot migration).
+- **Docs**: `docs/architecture.md` (with diagram) and `docs/setup.md`.
+- **Schema bug**: `src/db/schema.sql` includes `thread_ts`/`full_context` and the `decision_links` table; `tests/unit/schemaConsistency.test.ts` regression-tests schema/insert drift.
+- **Scopes/events**: `manifest.json` includes `message.groups`, `assistant_thread_started`, and the full bot scope list from the plan.
+- **Model**: intentionally swapped from the planned GPT-4o to Claude (Sonnet 5) — same detection contract, see `src/engine/detector.ts`.
+
+---
+
 ## The Problem
 
 In fast-moving Slack workspaces:
