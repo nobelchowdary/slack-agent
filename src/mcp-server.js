@@ -99,6 +99,18 @@ function createServer() {
 const app = express();
 app.use(express.json());
 
+// Auth middleware — requires Bearer token if MCP_SERVER_SECRET is set
+app.use('/mcp', (req, res, next) => {
+  const secret = process.env.MCP_SERVER_SECRET;
+  if (!secret) return next();
+  const auth = req.headers.authorization || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7) : null;
+  if (token !== secret) {
+    return res.status(401).json({ error: 'Unauthorized — invalid or missing Bearer token' });
+  }
+  next();
+});
+
 app.post('/mcp', async (req, res) => {
   try {
     const server = createServer();
