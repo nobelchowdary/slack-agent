@@ -31,17 +31,44 @@ async function connectDB() {
 }
 
 async function createTables() {
+  // decisions table — full schema including all columns
   await pool.query(`
     CREATE TABLE IF NOT EXISTS decisions (
       id SERIAL PRIMARY KEY,
       workspace_id TEXT NOT NULL,
       channel_id TEXT NOT NULL,
       summary TEXT NOT NULL,
+      full_context TEXT,
+      thread_ts TEXT,
       decided_by TEXT[],
       category TEXT DEFAULT 'general',
+      tags TEXT[] DEFAULT '{}',
       created_at TIMESTAMPTZ DEFAULT NOW()
     );
   `);
+
+  // Add columns if they don't exist (for existing databases)
+  await pool.query(`
+    ALTER TABLE decisions
+      ADD COLUMN IF NOT EXISTS thread_ts TEXT,
+      ADD COLUMN IF NOT EXISTS full_context TEXT,
+      ADD COLUMN IF NOT EXISTS tags TEXT[] DEFAULT '{}';
+  `);
+
+  // decision_links table — links decisions to external tools
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS decision_links (
+      id SERIAL PRIMARY KEY,
+      decision_id INTEGER REFERENCES decisions(id) ON DELETE CASCADE,
+      external_tool TEXT NOT NULL,
+      external_id TEXT,
+      external_url TEXT,
+      title TEXT,
+      status TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
+
   console.log('✅ Tables ready!');
 }
 
@@ -419,9 +446,43 @@ app.command('/decide', async ({ command, ack, respond, client }) => {
       break;
     }
     case 'export': {
-      await respond('⏳ Exporting all decisions to Notion...');
+      const exportFormat = args[0] || 'notion';
       const all = await pool.query('SELECT * FROM decisions WHERE workspace_id = $1 ORDER BY category, created_at DESC', [command.team_id]);
       if (all.rows.length === 0) { await respond('No decisions to export yet!'); return; }
+
+      if (exportFormat === 'csv') {
+        const header = 'ID,Summary,Category,Date,Channel';
+        const rows = all.rows.map(d =>
+          d.id + ',"' + d.summary.replace(/"/g, '\"') + '",' + d.category + ',' + new Date(d.created_at).toLocaleDateString() + ',' + d.channel_id
+        );
+        const csv = [header, ...rows].join('\n');
+        await respond({ blocks: [
+          { type: 'section', text: { type: 'mrkdwn', text: '*CSV Export (' + all.rows.length + ' decisions):*' } },
+          { type: 'section', text: { type: 'mrkdwn', text: '```' + csv + '```' } },
+        ]});
+        return;
+      }
+
+      if (exportFormat === 'markdown' || exportFormat === 'md') {
+        const grouped = {};
+        all.rows.forEach(d => {
+          if (!grouped[d.category]) grouped[d.category] = [];
+          grouped[d.category].push(d);
+        });
+        let md = '# DecisionIQ Export\n\nTotal: ' + all.rows.length + '\n\n';
+        Object.entries(grouped).forEach(([cat, decisions]) => {
+          md += '## ' + cat.toUpperCase() + '\n\n';
+          decisions.forEach(d => { md += '- ' + d.summary + '\n'; });
+          md += '\n';
+        });
+        await respond({ blocks: [
+          { type: 'section', text: { type: 'mrkdwn', text: '*Markdown Export (' + all.rows.length + ' decisions):*' } },
+          { type: 'section', text: { type: 'mrkdwn', text: '```' + md + '```' } },
+        ]});
+        return;
+      }
+
+      await respond('⏳ Exporting all decisions to Notion...');
 
       const grouped = {};
       all.rows.forEach(d => {

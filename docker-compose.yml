@@ -1,0 +1,19 @@
+version: '3.8'
+
+services:
+  bot:
+    build: .
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    restart: unless-stopped
+
+  mcp:
+    build: .
+    command: node src/mcp-server.js
+    ports:
+      - "3001:3001"
+    env_file:
+      - .env
+    restart: unless-stopped
