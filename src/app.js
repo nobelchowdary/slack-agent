@@ -3,6 +3,7 @@ const { App } = require('@slack/bolt');
 const { Pool } = require('pg');
 const Anthropic = require('@anthropic-ai/sdk');
 const { Client } = require('@notionhq/client');
+const cron = require('node-cron');
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } });
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
@@ -89,14 +90,36 @@ async function syncToNotion(summary, category, decidedBy) {
   }
 }
 
+// Keyword fallback when LLM fails
+function keywordFallback(messageText) {
+  const lower = messageText.toLowerCase();
+  const decisionKeywords = ['we decided', "let's go with", 'agreed', 'we will use', 'going with', 'the plan is', "we'll use", 'decided to', 'we are going to'];
+  const is_decision = decisionKeywords.some(k => lower.includes(k));
+  const words = lower.split(/\s+/).filter(w => w.length > 4).slice(0, 3);
+  return {
+    is_decision,
+    confidence: is_decision ? 0.76 : 0.3,
+    summary: is_decision ? messageText.substring(0, 120) : null,
+    category: 'general',
+    topics: words,
+    fallback: true,
+  };
+}
+
 // Single LLM call for both detection and topic extraction
 async function analyzeMessage(messageText) {
-  const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-6',
-    max_tokens: 400,
-    messages: [{
-      role: 'user',
-      content: `Analyze this Slack message. Reply in this exact JSON format only, no other text:
+  // Timeout after 8 seconds
+  const timeout = new Promise((_, reject) =>
+    setTimeout(() => reject(new Error('LLM timeout')), 8000)
+  );
+
+  try {
+    const llmCall = anthropic.messages.create({
+      model: 'claude-sonnet-4-6',
+      max_tokens: 400,
+      messages: [{
+        role: 'user',
+        content: `Analyze this Slack message. Reply in this exact JSON format only, no other text:
 {
   "is_decision": true or false,
   "confidence": 0.0 to 1.0,
@@ -108,11 +131,17 @@ async function analyzeMessage(messageText) {
 Message: "${messageText}"
 
 Decision indicators: "we decided", "let's go with", "agreed", "we will", "going with", "the plan is", "we'll use", "decided to".`
-    }]
-  });
-  let text = response.content[0].text.trim();
-  text = text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-  return JSON.parse(text);
+      }]
+    });
+
+    const response = await Promise.race([llmCall, timeout]);
+    let text = response.content[0].text.trim();
+    text = text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+    return JSON.parse(text);
+  } catch (err) {
+    console.warn('LLM failed, using keyword fallback:', err.message);
+    return keywordFallback(messageText);
+  }
 }
 
 const app = new App({
@@ -360,19 +389,49 @@ app.command('/decide', async ({ command, ack, respond, client }) => {
       if (!topic) { await respond('Example: `/decide recall database`'); return; }
       const workspaceId = command.team_id;
       const results = await pool.query(
-        `SELECT * FROM decisions WHERE workspace_id = $1 AND summary ILIKE $2 ORDER BY created_at DESC LIMIT 5`,
-        [workspaceId, `%${topic}%`]
+        `SELECT * FROM decisions
+         WHERE workspace_id = $1
+         AND (summary ILIKE $2 OR $3 = ANY(tags) OR full_context ILIKE $2)
+         ORDER BY created_at DESC LIMIT 5`,
+        [workspaceId, `%${topic}%`, topic.toLowerCase()]
       );
       if (results.rows.length === 0) { await respond(`No decisions found about *"${topic}"*.`); return; }
-      await respond({
-        blocks: [
-          { type: 'header', text: { type: 'plain_text', text: `🔍 Decisions about "${topic}"`, emoji: true } },
-          ...results.rows.map(d => ({
-            type: 'section',
-            text: { type: 'mrkdwn', text: `• *${d.summary}*\n  _${new Date(d.created_at).toLocaleDateString()} · ${d.category}_` },
-          })),
-        ],
+
+      // Fetch links for each decision
+      const decisionIds = results.rows.map(d => d.id);
+      const links = decisionIds.length > 0 ? await pool.query(
+        `SELECT * FROM decision_links WHERE decision_id = ANY($1)`,
+        [decisionIds]
+      ) : { rows: [] };
+      const linkMap = {};
+      links.rows.forEach(l => {
+        if (!linkMap[l.decision_id]) linkMap[l.decision_id] = [];
+        linkMap[l.decision_id].push(l);
       });
+
+      const decisionBlocks = results.rows.flatMap(d => {
+        const dLinks = linkMap[d.id] || [];
+        const linkText = dLinks.length > 0
+          ? '\n  🔗 ' + dLinks.map(l => `<${l.external_url}|${l.title || l.external_tool}>`).join(' · ')
+          : '';
+        return [
+          {
+            type: 'section',
+            text: { type: 'mrkdwn', text: `• *${d.summary}*\n  _${new Date(d.created_at).toLocaleDateString()} · ${d.category}${d.tags && d.tags.length ? ' · 🏷️ ' + d.tags.join(', ') : ''}_${linkText}` },
+            accessory: {
+              type: 'button',
+              text: { type: 'plain_text', text: '🔗 Add Link', emoji: true },
+              action_id: 'add_decision_link',
+              value: String(d.id),
+            },
+          },
+        ];
+      });
+
+      await respond({ blocks: [
+        { type: 'header', text: { type: 'plain_text', text: `🔍 Decisions about "${topic}"`, emoji: true } },
+        ...decisionBlocks,
+      ]});
       break;
     }
     case 'log': {
@@ -416,6 +475,13 @@ app.command('/decide', async ({ command, ack, respond, client }) => {
               optional: true,
               label: { type: 'plain_text', text: 'Why was this decided? (optional)' },
               element: { type: 'plain_text_input', action_id: 'rationale', multiline: true, placeholder: { type: 'plain_text', text: 'Reasons, constraints, context...' } },
+            },
+            {
+              type: 'input',
+              block_id: 'tags_block',
+              optional: true,
+              label: { type: 'plain_text', text: 'Tags (comma-separated, optional)' },
+              element: { type: 'plain_text_input', action_id: 'tags', placeholder: { type: 'plain_text', text: 'e.g. database, backend, Q3-2026' } },
             },
           ],
         },
@@ -568,6 +634,14 @@ app.event('app_home_opened', async ({ event, client }) => {
             { type: 'button', text: { type: 'plain_text', text: '🔍 Search Decisions', emoji: true }, action_id: 'home_search', style: 'primary' },
           ]},
           { type: 'divider' },
+          { type: 'section', text: { type: 'mrkdwn', text: '*🔎 Filter by Category*' } },
+          { type: 'actions', elements: [
+            { type: 'button', text: { type: 'plain_text', text: '🏗️ Architecture', emoji: true }, action_id: 'filter_architecture', value: 'architecture' },
+            { type: 'button', text: { type: 'plain_text', text: '📦 Product', emoji: true }, action_id: 'filter_product', value: 'product' },
+            { type: 'button', text: { type: 'plain_text', text: '⚙️ Process', emoji: true }, action_id: 'filter_process', value: 'process' },
+            { type: 'button', text: { type: 'plain_text', text: '👥 People', emoji: true }, action_id: 'filter_people', value: 'people' },
+          ]},
+          { type: 'divider' },
           { type: 'section', text: { type: 'mrkdwn', text: '*🕐 Recent Decisions*' } },
           ...decisionBlocks,
           { type: 'divider' },
@@ -627,11 +701,13 @@ app.view('manual_log_submit', async ({ ack, body, view, client }) => {
   const summary = view.state.values.summary_block.summary.value;
   const category = view.state.values.category_block.category.selected_option.value;
   const rationale = view.state.values.rationale_block?.rationale?.value || null;
+  const tagsRaw = view.state.values.tags_block?.tags?.value || '';
+  const tags = tagsRaw ? tagsRaw.split(',').map(t => t.trim()).filter(Boolean) : [];
 
   await pool.query(
-    `INSERT INTO decisions (workspace_id, channel_id, summary, decided_by, category, full_context)
-     VALUES ($1, $2, $3, $4, $5, $6)`,
-    [meta.workspace_id, meta.channel_id, summary, [meta.user], category, rationale]
+    `INSERT INTO decisions (workspace_id, channel_id, summary, decided_by, category, full_context, tags)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [meta.workspace_id, meta.channel_id, summary, [meta.user], category, rationale, tags]
   );
 
   let userName = meta.user;
@@ -646,6 +722,170 @@ app.view('manual_log_submit', async ({ ack, body, view, client }) => {
     text: `✅ *Decision logged!*\n_${summary}_ · ${category}`,
   });
 });
+
+// Add link to decision
+app.action('add_decision_link', async ({ ack, body, client }) => {
+  await ack();
+  const decisionId = body.actions[0].value;
+  await client.views.open({
+    trigger_id: body.trigger_id,
+    view: {
+      type: 'modal',
+      callback_id: 'add_link_submit',
+      private_metadata: decisionId,
+      title: { type: 'plain_text', text: '🔗 Link External Ticket' },
+      submit: { type: 'plain_text', text: 'Save Link' },
+      close: { type: 'plain_text', text: 'Cancel' },
+      blocks: [
+        {
+          type: 'input',
+          block_id: 'tool_block',
+          label: { type: 'plain_text', text: 'Tool' },
+          element: {
+            type: 'static_select',
+            action_id: 'tool',
+            initial_option: { text: { type: 'plain_text', text: 'Notion' }, value: 'notion' },
+            options: [
+              { text: { type: 'plain_text', text: 'Notion' }, value: 'notion' },
+              { text: { type: 'plain_text', text: 'Jira' }, value: 'jira' },
+              { text: { type: 'plain_text', text: 'Linear' }, value: 'linear' },
+              { text: { type: 'plain_text', text: 'GitHub' }, value: 'github' },
+              { text: { type: 'plain_text', text: 'Other' }, value: 'other' },
+            ],
+          },
+        },
+        {
+          type: 'input',
+          block_id: 'url_block',
+          label: { type: 'plain_text', text: 'URL' },
+          element: { type: 'plain_text_input', action_id: 'url', placeholder: { type: 'plain_text', text: 'https://...' } },
+        },
+        {
+          type: 'input',
+          block_id: 'title_block',
+          optional: true,
+          label: { type: 'plain_text', text: 'Title (optional)' },
+          element: { type: 'plain_text_input', action_id: 'title', placeholder: { type: 'plain_text', text: 'e.g. ARCH-142 or Design Doc' } },
+        },
+      ],
+    },
+  });
+});
+
+app.view('add_link_submit', async ({ ack, body, view }) => {
+  await ack();
+  const decisionId = view.private_metadata;
+  const tool = view.state.values.tool_block.tool.selected_option.value;
+  const url = view.state.values.url_block.url.value;
+  const title = view.state.values.title_block?.title?.value || null;
+
+  await pool.query(
+    `INSERT INTO decision_links (decision_id, external_tool, external_url, title) VALUES ($1, $2, $3, $4)`,
+    [decisionId, tool, url, title]
+  );
+  console.log(`🔗 Link added to decision ${decisionId}: ${url}`);
+});
+
+// Handle category filter buttons on App Home
+['architecture', 'product', 'process', 'people', 'budget', 'general'].forEach(category => {
+  app.action('filter_' + category, async ({ ack, body, client }) => {
+    await ack();
+    const workspaceId = body.team?.id || 'default';
+
+    const filtered = await pool.query(
+      'SELECT * FROM decisions WHERE workspace_id = $1 AND category = $2 ORDER BY created_at DESC LIMIT 10',
+      [workspaceId, category]
+    );
+
+    const decisionBlocks = filtered.rows.length === 0
+      ? [{ type: 'section', text: { type: 'mrkdwn', text: `_No ${category} decisions yet._` } }]
+      : filtered.rows.map(d => ({
+          type: 'section',
+          text: { type: 'mrkdwn', text: `📋 *${d.summary}*\n<#${d.channel_id}> · ${new Date(d.created_at).toLocaleDateString()}${d.tags && d.tags.length ? ' · 🏷️ ' + d.tags.join(', ') : ''}` }
+        }));
+
+    await client.views.publish({
+      user_id: body.user.id,
+      view: {
+        type: 'home',
+        blocks: [
+          { type: 'header', text: { type: 'plain_text', text: `🔎 ${category.charAt(0).toUpperCase() + category.slice(1)} Decisions`, emoji: true } },
+          { type: 'section', text: { type: 'mrkdwn', text: `Showing *${filtered.rows.length}* ${category} decisions` } },
+          { type: 'actions', elements: [
+            { type: 'button', text: { type: 'plain_text', text: '← Back to Dashboard', emoji: true }, action_id: 'home_back', style: 'primary' },
+          ]},
+          { type: 'divider' },
+          ...decisionBlocks,
+        ],
+      },
+    });
+  });
+});
+
+// Back button on filtered view
+app.action('home_back', async ({ ack, body, client }) => {
+  await ack();
+  // Re-trigger home by publishing a loading view — user can click Home tab to refresh
+  await client.views.publish({
+    user_id: body.user.id,
+    view: {
+      type: 'home',
+      blocks: [
+        { type: 'section', text: { type: 'mrkdwn', text: '_Loading dashboard... click the Home tab to refresh._' } },
+      ],
+    },
+  });
+});
+
+// Scheduled digest — runs every Monday at 9am
+// Sends a DM to all users who have logged decisions in the past week
+async function sendWeeklyDigests() {
+  console.log('📬 Running weekly digest...');
+  try {
+    const decisions = await pool.query(
+      `SELECT DISTINCT unnest(decided_by) as user_id, workspace_id FROM decisions
+       WHERE created_at > NOW() - INTERVAL '7 days'`
+    );
+
+    const userWorkspaces = {};
+    decisions.rows.forEach(r => {
+      if (!userWorkspaces[r.user_id]) userWorkspaces[r.user_id] = r.workspace_id;
+    });
+
+    for (const [userId, workspaceId] of Object.entries(userWorkspaces)) {
+      const userDecisions = await pool.query(
+        `SELECT * FROM decisions
+         WHERE workspace_id = $1 AND created_at > NOW() - INTERVAL '7 days'
+         ORDER BY created_at DESC`,
+        [workspaceId]
+      );
+
+      if (userDecisions.rows.length === 0) continue;
+
+      const lines = userDecisions.rows.map((d, i) =>
+        `${i + 1}. *${d.summary}*\n   _${new Date(d.created_at).toLocaleDateString()} · ${d.category}_`
+      ).join('\n\n');
+
+      await app.client.chat.postMessage({
+        channel: userId,
+        text: `📋 Weekly Decision Digest`,
+        blocks: [
+          { type: 'header', text: { type: 'plain_text', text: '📋 Weekly Decision Digest', emoji: true } },
+          { type: 'section', text: { type: 'mrkdwn', text: `Here's what your team decided this week:` } },
+          { type: 'section', text: { type: 'mrkdwn', text: lines } },
+          { type: 'context', elements: [{ type: 'mrkdwn', text: `Total: *${userDecisions.rows.length}* decisions · Use \`/decide recall <topic>\` to search` }] },
+        ],
+      });
+      console.log(`📬 Digest sent to ${userId}`);
+    }
+  } catch (err) {
+    console.error('Digest error:', err.message);
+  }
+}
+
+// Run every Monday at 9:00 AM
+cron.schedule('0 9 * * 1', sendWeeklyDigests, { timezone: 'Asia/Kolkata' });
+console.log('⏰ Weekly digest scheduled for Mondays at 9am IST');
 
 (async () => {
   await connectDB();
