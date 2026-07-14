@@ -900,3 +900,24 @@ console.log('⏰ Weekly digest scheduled for Mondays at 9am IST');
   }
   console.log('⚡ DecisionIQ is running!');
 })();
+
+// HTTP server for OAuth redirect and health check
+const express = require('express');
+const httpApp = express();
+const HTTP_PORT = process.env.PORT || 3000;
+
+httpApp.get('/health', (req, res) => {
+  res.json({ status: 'ok', service: 'DecisionIQ' });
+});
+
+httpApp.get('/slack/oauth_redirect', (req, res) => {
+  res.send('<html><body style="font-family:sans-serif;text-align:center;padding:50px"><h1>🧠 DecisionIQ</h1><p>Thanks for installing DecisionIQ!</p><p>Open Slack and type <code>/decide help</code> to get started.</p></body></html>');
+});
+
+httpApp.get('/', (req, res) => {
+  res.send('<html><body style="font-family:sans-serif;text-align:center;padding:50px"><h1>🧠 DecisionIQ</h1><p>Intelligent Decision Capture Agent for Slack</p><p><a href="https://github.com/nobelchowdary/slack-agent">View on GitHub</a></p></body></html>');
+});
+
+httpApp.listen(HTTP_PORT, () => {
+  console.log("🌐 HTTP server running on port " + HTTP_PORT);
+});
